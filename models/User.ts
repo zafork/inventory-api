@@ -6,6 +6,8 @@ export default (sequelize: Sequelize) => {
         public email!: string;
         public password!: string;
         public name!: string;
+        public resetPasswordToken!: string | null;
+        public resetPasswordExpires!: Date | null;
     }
 
     User.init({
@@ -25,6 +27,14 @@ export default (sequelize: Sequelize) => {
         },
         name: {
             type: DataTypes.STRING,
+            allowNull: true,
+        },
+        resetPasswordToken: {
+            type: DataTypes.STRING,
+            allowNull: true,
+        },
+        resetPasswordExpires: {
+            type: DataTypes.DATE,
             allowNull: true,
         }
     }, {
