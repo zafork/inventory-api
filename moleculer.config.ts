@@ -1,5 +1,7 @@
 import type { BrokerOptions, MetricRegistry, ServiceBroker } from "moleculer";
 import { Errors } from "moleculer";
+import dotenv from "dotenv";
+dotenv.config();
 
 /**
  * Moleculer ServiceBroker configuration file

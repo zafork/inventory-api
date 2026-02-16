@@ -9,13 +9,19 @@ import { RegisterDto, LoginDto, RefreshTokenDto } from "../validators/auth.dto";
 import { validate } from "class-validator";
 import { plainToInstance } from "class-transformer";
 import { AppError } from "../utils/AppError";
+import { Transaction } from "sequelize";
 
-const JWT_SECRET = process.env.JWT_SECRET || "secret_key";
-const REFRESH_SECRET = process.env.REFRESH_SECRET || "refresh_secret_key";
+
+const JWT_SECRET = process.env.JWT_SECRET;
+const REFRESH_SECRET = process.env.REFRESH_SECRET;
 
 export default class AuthService extends Service {
     public constructor(broker: ServiceBroker) {
         super(broker);
+
+        if (!JWT_SECRET || !REFRESH_SECRET) {
+            throw new Error("JWT_SECRET or REFRESH_SECRET is not defined.");
+        }
 
         this.parseServiceSchema({
             name: "auth",
@@ -107,30 +113,43 @@ export default class AuthService extends Service {
                         refreshToken: "string"
                     },
                     async handler(ctx: Context<RefreshTokenDto>) {
+
+                        const { refreshToken } = ctx.params;
+
+                        let decoded: any;
                         try {
-                            const { refreshToken } = ctx.params;
+                            decoded = jwt.verify(refreshToken, REFRESH_SECRET);
+                        } catch (err) {
+                            throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
+                        }
 
-                            let decoded: any;
-                            try {
-                                decoded = jwt.verify(refreshToken, REFRESH_SECRET);
-                            } catch (err) {
-                                throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
-                            }
+                        const sequelize = this.adapter.db;
 
-                            const storedToken = await RefreshToken.findOne({ where: { token: refreshToken } });
+                        return await sequelize.transaction(async (t: Transaction) => {
+                            const storedToken = await RefreshToken.findOne({
+                                where: { token: refreshToken },
+                                transaction: t,
+                                lock: t.LOCK.UPDATE
+                            });
+
 
                             if (!storedToken) {
                                 throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
                             }
 
                             if (storedToken.revoked) {
-                                await RefreshToken.update({ revoked: true }, { where: { userId: storedToken.userId } });
-                                this.logger.warn(`Security Alert: Attempted reuse of revoked token.`);
+                                this.logger.warn(`Security Alert: Attempted reuse of revoked token for user ${storedToken.userId}.`);
+
+                                await RefreshToken.update(
+                                    { revoked: true },
+                                    { where: { userId: storedToken.userId }, transaction: t }
+                                );
+
                                 throw new AppError("Security Risk: Reuse detection triggered.", 403, "SECURITY_RISK");
                             }
 
                             const newAccessToken = jwt.sign(
-                                { id: decoded.id },
+                                { id: decoded.id, email: decoded.email, role: decoded.role },
                                 JWT_SECRET,
                                 { expiresIn: "15m" }
                             );
@@ -144,16 +163,15 @@ export default class AuthService extends Service {
                             await storedToken.update({
                                 revoked: true,
                                 replacedByToken: newRefreshTokenStr
-                            });
+                            }, { transaction: t });
 
                             await RefreshToken.create({
                                 token: newRefreshTokenStr,
                                 userId: storedToken.userId,
                                 expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
-                            });
+                            }, { transaction: t });
 
                             const user = await this.adapter.findById(decoded.id);
-
                             const userProfile = await this.transformDocuments(ctx, {}, user);
 
                             return {
@@ -161,10 +179,7 @@ export default class AuthService extends Service {
                                 refreshToken: newRefreshTokenStr,
                                 user: userProfile
                             };
-                        } catch (err) {
-                            this.logger.error("Refresh Token Error", err);
-                            throw err;
-                        }
+                        });
                     }
                 },
                 logout: {
@@ -182,7 +197,7 @@ export default class AuthService extends Service {
                 resolveToken: {
                     cache: {
                         keys: ["token"],
-                        ttl: 60 * 60
+                        ttl: 60 * 10
                     },
                     params: {
                         token: "string"
@@ -200,13 +215,6 @@ export default class AuthService extends Service {
             },
 
             async started() {
-                try {
-                    await User.sequelize!.sync({ alter: true });
-                    await RefreshToken.sync({ alter: true });
-                    this.logger.info("Database synced successfully");
-                } catch (err) {
-                    this.logger.error("Database sync failed", err);
-                }
             }
         });
     }
