@@ -1,26 +1,17 @@
 import { Service, ServiceBroker, Context } from "moleculer";
 import DbService from "moleculer-db";
 import SequelizeAdapter from "moleculer-db-adapter-sequelize";
-import * as bcrypt from "bcrypt";
-import * as jwt from "jsonwebtoken";
-import * as crypto from "crypto";
 import { User, RefreshToken } from "../models";
 import { RegisterDto, LoginDto, RefreshTokenDto, ForgotPasswordDto, ResetPasswordDto } from "../validators/auth.dto";
 import { validate } from "class-validator";
 import { plainToInstance } from "class-transformer";
-import { AppError } from "../utils/AppError";
+import { AppError, AuthUtils } from "../utils";
 import { Transaction, Op } from "sequelize";
-
-const JWT_SECRET = process.env.JWT_SECRET;
-const REFRESH_SECRET = process.env.REFRESH_SECRET;
+import config from "../config";
 
 export default class AuthService extends Service {
     public constructor(broker: ServiceBroker) {
         super(broker);
-
-        if (!JWT_SECRET || !REFRESH_SECRET) {
-            throw new Error("FATAL: JWT_SECRET or REFRESH_SECRET is not defined.");
-        }
 
         this.parseServiceSchema({
             name: "auth",
@@ -48,7 +39,7 @@ export default class AuthService extends Service {
                         const count = await this.adapter.count({ query: { email } });
                         if (count > 0) throw new AppError("Email already exists", 422, "EMAIL_EXISTS");
 
-                        const hashedPassword = await bcrypt.hash(password, 10);
+                        const hashedPassword = await AuthUtils.hashPassword(password);
                         await this.adapter.insert({ email, password: hashedPassword, name });
 
                         return {
@@ -73,16 +64,19 @@ export default class AuthService extends Service {
                         const user = await this.adapter.findOne({ where: { email } });
                         if (!user) throw new AppError("Invalid email or password", 401, "INVALID_CREDENTIALS");
 
-                        const isValid = await bcrypt.compare(password, user.password);
+                        const isValid = await AuthUtils.comparePassword(password, user.password);
                         if (!isValid) throw new AppError("Invalid email or password", 401, "INVALID_CREDENTIALS");
 
-                        const accessToken = this.generateAccessToken(user);
-                        const { token: refreshTokenStr, jti } = this.generateRefreshToken(user);
+                        const accessToken = AuthUtils.generateAccessToken({ id: user.id, email: user.email, name: user.name });
+                        const { token: refreshTokenStr } = AuthUtils.generateRefreshToken({ id: user.id });
+
+                        const expiresAt = new Date();
+                        expiresAt.setDate(expiresAt.getDate() + 7);
 
                         await RefreshToken.create({
                             token: refreshTokenStr,
                             userId: user.id,
-                            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+                            expiresAt
                         });
 
                         return {
@@ -98,10 +92,9 @@ export default class AuthService extends Service {
                     },
                     async handler(ctx: Context<RefreshTokenDto>) {
                         const { refreshToken } = ctx.params;
-
                         let decoded: any;
                         try {
-                            decoded = jwt.verify(refreshToken, REFRESH_SECRET!);
+                            decoded = AuthUtils.verifyToken(refreshToken, config.refreshToken.secret!);
                         } catch (err) {
                             throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
                         }
@@ -126,28 +119,21 @@ export default class AuthService extends Service {
                                 throw new AppError("Security Risk: Reuse detection triggered.", 403, "SECURITY_RISK");
                             }
 
-                            const accessToken = jwt.sign(
-                                { id: decoded.id, email: decoded.email, name: decoded.name },
-                                JWT_SECRET!,
-                                { expiresIn: "15m" }
-                            );
-
-                            const newRefreshTokenId = crypto.randomUUID();
-                            const newRefreshTokenStr = jwt.sign(
-                                { id: decoded.id, jti: newRefreshTokenId },
-                                REFRESH_SECRET!,
-                                { expiresIn: "7d" }
-                            );
+                            const accessToken = AuthUtils.generateAccessToken({ id: decoded.id, email: decoded.email, name: decoded.name });
+                            const { token: newRefreshTokenStr } = AuthUtils.generateRefreshToken({ id: decoded.id });
 
                             await storedToken.update({
                                 revoked: true,
                                 replacedByToken: newRefreshTokenStr
                             }, { transaction: t });
 
+                            const expiresAt = new Date();
+                            expiresAt.setDate(expiresAt.getDate() + 7);
+
                             await RefreshToken.create({
                                 token: newRefreshTokenStr,
                                 userId: storedToken.userId,
-                                expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+                                expiresAt
                             }, { transaction: t });
 
                             return {
@@ -180,7 +166,7 @@ export default class AuthService extends Service {
                     },
                     async handler(ctx: Context<{ token: string }>) {
                         try {
-                            return jwt.verify(ctx.params.token, JWT_SECRET!);
+                            return AuthUtils.verifyToken(ctx.params.token);
                         } catch (err) {
                             return null;
                         }
@@ -197,13 +183,11 @@ export default class AuthService extends Service {
                         if (errors.length > 0) throw new AppError("Validation Error", 422, "VALIDATION_ERROR", errors);
 
                         const user = await this.adapter.findOne({ where: { email: dto.email } });
-
                         const responseMsg = { message: "If your email is registered, you will receive a password reset link." };
-
                         if (!user) return responseMsg;
 
-                        const resetToken = crypto.randomBytes(32).toString("hex");
-                        const resetTokenExpires = new Date(Date.now() + 3600000);
+                        const resetToken = AuthUtils.generateRandomToken();
+                        const resetTokenExpires = new Date(Date.now() + config.security.resetTokenExpiresIn);
 
                         await user.update({
                             resetPasswordToken: resetToken,
@@ -233,11 +217,9 @@ export default class AuthService extends Service {
                             }
                         });
 
-                        if (!user) {
-                            throw new AppError("Password reset token is invalid or has expired.", 400, "INVALID_TOKEN");
-                        }
+                        if (!user) throw new AppError("Password reset token is invalid or has expired.", 400, "INVALID_TOKEN");
 
-                        const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
+                        const hashedPassword = await AuthUtils.hashPassword(dto.newPassword);
 
                         await user.update({
                             password: hashedPassword,
@@ -253,23 +235,5 @@ export default class AuthService extends Service {
             async started() {
             }
         });
-    }
-
-    private generateAccessToken(user: any): string {
-        return jwt.sign(
-            { id: user.id, email: user.email, name: user.name },
-            JWT_SECRET!,
-            { expiresIn: "15m" }
-        );
-    }
-
-    private generateRefreshToken(user: any): { token: string, jti: string } {
-        const jti = crypto.randomUUID();
-        const token = jwt.sign(
-            { id: user.id, jti },
-            REFRESH_SECRET!,
-            { expiresIn: "7d" }
-        );
-        return { token, jti };
     }
 }

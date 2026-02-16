@@ -5,7 +5,7 @@ import { Product } from "../models";
 import { CreateProductDto, UpdateProductDto } from "../validators/product.dto";
 import { validate } from "class-validator";
 import { plainToInstance } from "class-transformer";
-import { AppError } from "../utils/AppError";
+import { AppError } from "../utils";
 
 interface Meta {
     user: any;
