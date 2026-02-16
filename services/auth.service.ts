@@ -3,9 +3,15 @@ import DbService from "moleculer-db";
 import SequelizeAdapter from "moleculer-db-adapter-sequelize";
 import * as bcrypt from "bcrypt";
 import * as jwt from "jsonwebtoken";
-import { User } from "../models";
+import * as crypto from "crypto";
+import { User, RefreshToken } from "../models";
+import { RegisterDto, LoginDto, RefreshTokenDto } from "../validators/auth.dto";
+import { validate } from "class-validator";
+import { plainToInstance } from "class-transformer";
+import { AppError } from "../utils/AppError";
 
 const JWT_SECRET = process.env.JWT_SECRET || "secret_key";
+const REFRESH_SECRET = process.env.REFRESH_SECRET || "refresh_secret_key";
 
 export default class AuthService extends Service {
     public constructor(broker: ServiceBroker) {
@@ -19,76 +25,164 @@ export default class AuthService extends Service {
 
             settings: {
                 fields: ["id", "email", "name"],
-                entityValidator: {
-                    email: { type: "email" },
-                    password: { type: "string", min: 6 },
-                    name: { type: "string" },
-                }
             },
 
             actions: {
                 register: {
                     params: {
-                        email: { type: "email" },
-                        password: { type: "string", min: 6 },
-                        name: { type: "string" },
+                        email: "string",
+                        password: "string",
+                        name: "string"
                     },
-                    async handler(ctx: Context<any>) {
-                        const { email, password, name } = ctx.params;
+                    async handler(ctx: Context<RegisterDto>) {
+                        const dto = plainToInstance(RegisterDto, ctx.params);
+                        const errors = await validate(dto);
+                        if (errors.length > 0) throw new AppError("Validation Error", 422, "VALIDATION_ERROR", errors);
 
-                        // Check if user exists
+                        const { email, password, name } = dto;
                         const count = await this.adapter.count({ query: { email } });
-                        if (count > 0) {
-                            throw new Error("Email already exists");
-                        }
+                        if (count > 0) throw new AppError("Email already exists", 422, "EMAIL_EXISTS");
 
                         const hashedPassword = await bcrypt.hash(password, 10);
+                        const user = await this.adapter.insert({ email, password: hashedPassword, name });
 
-                        const user = await this.adapter.insert({
-                            email,
-                            password: hashedPassword,
-                            name,
-                        });
-
-                        return this.transformDocuments(ctx, {}, user);
-                    },
+                        return await this.transformDocuments(ctx, {}, user);
+                    }
                 },
 
                 login: {
                     params: {
-                        email: { type: "email" },
-                        password: { type: "string" },
+                        email: "string",
+                        password: "string"
                     },
-                    async handler(ctx: Context<any>) {
-                        const { email, password } = ctx.params;
+                    async handler(ctx: Context<LoginDto>) {
+                        const dto = plainToInstance(LoginDto, ctx.params);
+                        const errors = await validate(dto);
+                        if (errors.length > 0) {
+                            throw new AppError("Validation Error", 422, "VALIDATION_ERROR", errors);
+                        }
+
+                        const { email, password } = dto;
 
                         const user = await this.adapter.findOne({ where: { email } });
                         if (!user) {
-                            throw new Error("Invalid email or password");
+                            throw new AppError("Invalid email or password", 401, "INVALID_CREDENTIALS");
                         }
 
                         const isValid = await bcrypt.compare(password, user.password);
                         if (!isValid) {
-                            throw new Error("Invalid email or password");
+                            throw new AppError("Invalid email or password", 401, "INVALID_CREDENTIALS");
                         }
 
-                        const token = jwt.sign(
+                        const accessToken = jwt.sign(
                             { id: user.id, email: user.email, name: user.name },
                             JWT_SECRET,
-                            { expiresIn: "10h" }
+                            { expiresIn: "15m" }
                         );
 
+                        const refreshTokenStr = jwt.sign(
+                            { id: user.id, jti: crypto.randomUUID() },
+                            REFRESH_SECRET,
+                            { expiresIn: "7d" }
+                        );
+
+                        await RefreshToken.create({
+                            token: refreshTokenStr,
+                            userId: user.id,
+                            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+                        });
+
+                        const userProfile = await this.transformDocuments(ctx, {}, user);
+
                         return {
-                            user: this.transformDocuments(ctx, {}, user),
-                            token,
+                            user: userProfile,
+                            accessToken,
+                            refreshToken: refreshTokenStr
                         };
                     },
+                },
+
+                refreshToken: {
+                    params: {
+                        refreshToken: "string"
+                    },
+                    async handler(ctx: Context<RefreshTokenDto>) {
+                        try {
+                            const { refreshToken } = ctx.params;
+
+                            let decoded: any;
+                            try {
+                                decoded = jwt.verify(refreshToken, REFRESH_SECRET);
+                            } catch (err) {
+                                throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
+                            }
+
+                            const storedToken = await RefreshToken.findOne({ where: { token: refreshToken } });
+
+                            if (!storedToken) {
+                                throw new AppError("Invalid Refresh Token", 401, "INVALID_TOKEN");
+                            }
+
+                            if (storedToken.revoked) {
+                                await RefreshToken.update({ revoked: true }, { where: { userId: storedToken.userId } });
+                                this.logger.warn(`Security Alert: Attempted reuse of revoked token.`);
+                                throw new AppError("Security Risk: Reuse detection triggered.", 403, "SECURITY_RISK");
+                            }
+
+                            const newAccessToken = jwt.sign(
+                                { id: decoded.id },
+                                JWT_SECRET,
+                                { expiresIn: "15m" }
+                            );
+
+                            const newRefreshTokenStr = jwt.sign(
+                                { id: decoded.id, jti: crypto.randomUUID() },
+                                REFRESH_SECRET,
+                                { expiresIn: "7d" }
+                            );
+
+                            await storedToken.update({
+                                revoked: true,
+                                replacedByToken: newRefreshTokenStr
+                            });
+
+                            await RefreshToken.create({
+                                token: newRefreshTokenStr,
+                                userId: storedToken.userId,
+                                expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+                            });
+
+                            const user = await this.adapter.findById(decoded.id);
+
+                            const userProfile = await this.transformDocuments(ctx, {}, user);
+
+                            return {
+                                accessToken: newAccessToken,
+                                refreshToken: newRefreshTokenStr,
+                                user: userProfile
+                            };
+                        } catch (err) {
+                            this.logger.error("Refresh Token Error", err);
+                            throw err;
+                        }
+                    }
+                },
+                logout: {
+                    auth: "required",
+                    params: {
+                        refreshToken: "string"
+                    },
+                    async handler(ctx: Context<RefreshTokenDto>) {
+                        const { refreshToken } = ctx.params;
+                        await RefreshToken.update({ revoked: true }, { where: { token: refreshToken } });
+                        return { message: "Logged out successfully" };
+                    }
                 },
 
                 resolveToken: {
                     cache: {
                         keys: ["token"],
-                        ttl: 60 * 60 // 1 hour
+                        ttl: 60 * 60
                     },
                     params: {
                         token: "string"
@@ -108,6 +202,7 @@ export default class AuthService extends Service {
             async started() {
                 try {
                     await User.sequelize!.sync({ alter: true });
+                    await RefreshToken.sync({ alter: true });
                     this.logger.info("Database synced successfully");
                 } catch (err) {
                     this.logger.error("Database sync failed", err);

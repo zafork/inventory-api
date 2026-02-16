@@ -23,7 +23,7 @@ const ApiService: ServiceSchema<ApiSettingsSchema> = {
 				use: [],
 				mergeParams: true,
 				authentication: true,
-				authorization: false, // We'll handle authorization in services hooks if needed, or enable here if we want global RBAC
+				authorization: false,
 				autoAliases: true,
 
 				aliases: {},
@@ -57,30 +57,22 @@ const ApiService: ServiceSchema<ApiSettingsSchema> = {
 	},
 
 	methods: {
-		/**
-		 * Authenticate the request. It check the `Authorization` token value in the request header.
-		 * Check the token value & resolve the user by the token.
-		 * The resolved user will be available in `ctx.meta.user`
-		 */
 		async authenticate(
 			ctx: Context,
 			route: Route,
 			req: IncomingRequest,
 		): Promise<Record<string, unknown> | null> {
-			// Read the token from header
 			const auth = req.headers.authorization;
 
 			if (auth && auth.startsWith("Bearer ")) {
 				const token = auth.slice(7);
 
-				// Verify token
 				try {
 					const user = await ctx.call("auth.resolveToken", { token });
 					if (user) {
 						return user as Record<string, unknown>;
 					}
 				} catch (err) {
-					// Token invalid
 				}
 
 				throw new ApiGateway.Errors.UnAuthorizedError(
